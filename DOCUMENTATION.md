@@ -65,7 +65,7 @@ Mobile App (Stock Android or GrapheneOS, no Play Services)
 
 2. **`GET /healthz`**
    - Exempt from rate limiting.
-   - Readiness probe returning `200 OK` when trust anchors are synced and fresh, or **`503 Service Unavailable`** when the Google CRL is unsynced/stale (>48h) or GrapheneOS keys are required and unsynced.
+   - Readiness probe returning `200 OK` when the Google CRL is synced and fresh, or **`503 Service Unavailable`** (`status: "unavailable"`) when it is unsynced/stale (>48h). If GrapheneOS keys are required but unsynced it still returns `200 OK` with `status: "degraded"`: stock devices keep working and GrapheneOS (SelfSigned) attestations are refused until the keys sync.
    - Intentionally omits internal error strings and live challenge counts from the public JSON response.
 
 3. **`POST /v1/challenge`**

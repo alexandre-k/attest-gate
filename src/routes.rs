@@ -72,18 +72,28 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<HealthRespo
     let anchors = state.trust_anchors.read().await;
     let google_crl = anchors.crl_status(now);
     let grapheneos = anchors.grapheneos_status();
-    let ready = anchors.is_crl_fresh(now) && (!state.config.allow_grapheneos || grapheneos.synced);
+    // Only the Google CRL gates readiness: every attestation needs it. GrapheneOS
+    // keys are optional to serving: while they are unsynced, SelfSigned
+    // (GrapheneOS) attestations fail closed in attestation.rs, and stock devices
+    // keep working. That state is reported as "degraded" with 200 OK.
+    let ready = anchors.is_crl_fresh(now);
+    let degraded = state.config.allow_grapheneos && !grapheneos.synced;
 
     let status_code = if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
+    let status = match (ready, degraded) {
+        (false, _) => "unavailable",
+        (true, true) => "degraded",
+        (true, false) => "ok",
+    };
 
     (
         status_code,
         Json(HealthResponse {
-            status: if ready { "ok" } else { "degraded" },
+            status,
             google_crl,
             grapheneos,
         }),

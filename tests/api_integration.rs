@@ -157,7 +157,20 @@ async fn healthz_livez_and_challenge_endpoints_work() {
     let err_json: Value = serde_json::from_slice(&err_body).unwrap();
     assert_eq!(err_json["message"], "Attestation verification failed");
 
-    // 4. GET /healthz returns 503 Service Unavailable when CRL is unsynced/stale (while /livez stays 200)
+    // 4. GrapheneOS keys unsynced but CRL fresh -> still ready (200), reported "degraded"
+    state.trust_anchors.write().await.grapheneos_last_synced_unix = None;
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let health: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["grapheneos"]["synced"], false);
+
+    // 5. GET /healthz returns 503 Service Unavailable when CRL is unsynced/stale (while /livez stays 200)
     state.trust_anchors.write().await.crl_last_synced_unix = None;
     let resp = app
         .clone()
