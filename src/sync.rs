@@ -19,12 +19,15 @@ pub const GRAPHENEOS_SIG_URL: &str = "https://grapheneos.org/attestation.json.si
 ///
 /// GrapheneOS 2026120600 switched signing from Ed25519 to ECDSA P-521; the new `allowed_signers`
 /// lists both keys and is signed by the legacy Ed25519 key (`allowed_signers.ed25519.sig`).
-/// `attestation.json.sig` is now made with the P-521 key. The Ed25519 key stays accepted until
-/// GrapheneOS retires it from `allowed_signers`; remove it here then.
+/// `attestation.json.sig` is now made with the P-521 key.
+///
+/// Kept in step with `allowed_signers` by `.github/workflows/grapheneos-keys.yml`, which opens a
+/// PR when it changes and the new file is signed by a key pinned here. Keep the array format:
+/// the workflow rewrites it.
 pub const GRAPHENEOS_SSH_PUBKEYS: &[&str] = &[
-    // Current: ECDSA P-521, SHA256:76bgcCAUVFSZK6VuQm/f1VyzoXGATL7R9ib+b8RIzDc
+    // ecdsa-sha2-nistp521, SHA256:76bgcCAUVFSZK6VuQm/f1VyzoXGATL7R9ib+b8RIzDc
     "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAAFnz739xXfxQWo8zmkThz7ZTDoVm+tVR+6CVzeB1Z4WyFNgShqgOyOejb+UqXvfs8XgCteyy3qVKRxeMY4MCMhrgHKm9da+uK5dw6Vvdu8jgTIObdwYHs2oc1+RWnzIKsg+XlCGdIHwkJ4jIvUWXyFd/oFDtxRbbUSVTCyg1QtcQyhkw== contact@grapheneos.org",
-    // Legacy: Ed25519 (signs the P-521 key's allowed_signers)
+    // ssh-ed25519, SHA256:AhgHif0mei+9aNyKLfMZBh2yptHdw/aN7Tlh/j2eFwM
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUg/m5CoP83b0rfSCzYSVA4cw4ir49io5GPoxbgxdJE contact@grapheneos.org",
 ];
 pub const GRAPHENEOS_SIG_NAMESPACE: &str = "attestation keys";
@@ -422,12 +425,10 @@ mod tests {
             .iter()
             .map(|k| SshPublicKey::from_openssh(k).unwrap())
             .collect();
-        assert_eq!(keys[0].algorithm().as_str(), "ecdsa-sha2-nistp521");
-        assert_eq!(
-            keys[0].fingerprint(HashAlg::Sha256).to_string(),
-            "SHA256:76bgcCAUVFSZK6VuQm/f1VyzoXGATL7R9ib+b8RIzDc"
-        );
-        assert!(keys[1].key_data().ed25519().is_some());
+        assert!(!keys.is_empty());
+        for k in &keys {
+            assert!(k.key_data().ed25519().is_some() || k.key_data().ecdsa().is_some());
+        }
     }
 
     #[test]
