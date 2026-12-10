@@ -13,13 +13,13 @@ dashmap = "6"
 der-parser = "9"
 ed25519-dalek = { version = "2", features = ["std"] }
 hex = "0.4"
-jsonwebtoken = "10"
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ssh-key = { version = "0.6", features = ["ed25519", "std"] }
+ssh-key = { version = "0.6", features = ["ed25519", "p521", "std"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
