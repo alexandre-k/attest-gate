@@ -15,8 +15,18 @@ pub const GOOGLE_CRL_URL: &str = "https://android.googleapis.com/attestation/sta
 pub const GRAPHENEOS_KEYS_URL: &str = "https://grapheneos.org/attestation.json";
 pub const GRAPHENEOS_SIG_URL: &str = "https://grapheneos.org/attestation.json.sig";
 
-/// Official GrapheneOS OpenSSH Ed25519 signing key (`https://grapheneos.org/allowed_signers`).
-pub const GRAPHENEOS_SSH_PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUg/m5CoP83b0rfSCzYSVA4cw4ir49io5GPoxbgxdJE contact@grapheneos.org";
+/// GrapheneOS signing keys for `contact@grapheneos.org` (`https://releases.grapheneos.org/allowed_signers`).
+///
+/// GrapheneOS 2026120600 switched signing from Ed25519 to ECDSA P-521; the new `allowed_signers`
+/// lists both keys and is signed by the legacy Ed25519 key (`allowed_signers.ed25519.sig`).
+/// `attestation.json.sig` is now made with the P-521 key. The Ed25519 key stays accepted until
+/// GrapheneOS retires it from `allowed_signers`; remove it here then.
+pub const GRAPHENEOS_SSH_PUBKEYS: &[&str] = &[
+    // Current: ECDSA P-521, SHA256:76bgcCAUVFSZK6VuQm/f1VyzoXGATL7R9ib+b8RIzDc
+    "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAAFnz739xXfxQWo8zmkThz7ZTDoVm+tVR+6CVzeB1Z4WyFNgShqgOyOejb+UqXvfs8XgCteyy3qVKRxeMY4MCMhrgHKm9da+uK5dw6Vvdu8jgTIObdwYHs2oc1+RWnzIKsg+XlCGdIHwkJ4jIvUWXyFd/oFDtxRbbUSVTCyg1QtcQyhkw== contact@grapheneos.org",
+    // Legacy: Ed25519 (signs the P-521 key's allowed_signers)
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIUg/m5CoP83b0rfSCzYSVA4cw4ir49io5GPoxbgxdJE contact@grapheneos.org",
+];
 pub const GRAPHENEOS_SIG_NAMESPACE: &str = "attestation keys";
 
 /// Sync interval when healthy: every 6 hours.
@@ -121,7 +131,7 @@ pub async fn sync_once(
             http,
             GRAPHENEOS_KEYS_URL,
             GRAPHENEOS_SIG_URL,
-            GRAPHENEOS_SSH_PUBKEY,
+            GRAPHENEOS_SSH_PUBKEYS,
             min_ts,
         )
         .await
@@ -223,7 +233,7 @@ pub async fn fetch_and_verify_grapheneos(
     http: &reqwest::Client,
     json_url: &str,
     sig_url: &str,
-    expected_ssh_pubkey: &str,
+    pinned_ssh_pubkeys: &[&str],
     min_timestamp: u64,
 ) -> Result<(HashSet<String>, u64)> {
     let (json_res, sig_res) = tokio::join!(
@@ -250,7 +260,7 @@ pub async fn fetch_and_verify_grapheneos(
     )
     .await?;
 
-    verify_and_parse_grapheneos(&json_bytes, &sig_bytes, expected_ssh_pubkey, min_timestamp)
+    verify_and_parse_grapheneos(&json_bytes, &sig_bytes, pinned_ssh_pubkeys, min_timestamp)
 }
 
 /// Verifies the OpenSSH `SSHSIG` signature on `attestation.json`, enforces monotonic `timestamp`,
@@ -258,19 +268,25 @@ pub async fn fetch_and_verify_grapheneos(
 pub fn verify_and_parse_grapheneos(
     json_bytes: &[u8],
     sig_bytes: &[u8],
-    expected_ssh_pubkey: &str,
+    pinned_ssh_pubkeys: &[&str],
     min_timestamp: u64,
 ) -> Result<(HashSet<String>, u64)> {
-    let expected_key = SshPublicKey::from_openssh(expected_ssh_pubkey)
-        .context("invalid pinned GrapheneOS OpenSSH public key")?;
-
     let ssh_sig =
         SshSig::from_pem(sig_bytes).context("failed to parse GrapheneOS SSHSIG signature PEM")?;
 
-    // 1. Verify the signature was produced by the exact pinned public key.
-    if ssh_sig.public_key() != expected_key.key_data() {
-        bail!("GrapheneOS signature public key does not match pinned contact@grapheneos.org key");
+    // 1. The signature must come from one of the exact pinned public keys.
+    let mut expected_key = None;
+    for pinned in pinned_ssh_pubkeys {
+        let key = SshPublicKey::from_openssh(pinned)
+            .context("invalid pinned GrapheneOS OpenSSH public key")?;
+        if ssh_sig.public_key() == key.key_data() {
+            expected_key = Some(key);
+            break;
+        }
     }
+    let Some(expected_key) = expected_key else {
+        bail!("GrapheneOS signature public key does not match any pinned contact@grapheneos.org key");
+    };
 
     // 2. Verify namespace matches "attestation keys".
     if ssh_sig.namespace() != GRAPHENEOS_SIG_NAMESPACE {
@@ -281,30 +297,24 @@ pub fn verify_and_parse_grapheneos(
         );
     }
 
-    // 3. Verify cryptographic Ed25519 signature over the SSHSIG signed data payload
-    //    using both `ssh-key` and `ed25519-dalek`.
+    // 3. Verify the signature over the SSHSIG signed data (Ed25519 or ECDSA P-521).
     expected_key
         .verify(GRAPHENEOS_SIG_NAMESPACE, json_bytes, &ssh_sig)
         .context("GrapheneOS OpenSSH signature verification failed")?;
 
-    let ed_pub = expected_key
-        .key_data()
-        .ed25519()
-        .context("expected Ed25519 public key for GrapheneOS")?;
-    let verifying_key = VerifyingKey::from_bytes(&ed_pub.0)
-        .context("invalid Ed25519 verifying key bytes")?;
-    let signed_data = SshSig::signed_data(
-        GRAPHENEOS_SIG_NAMESPACE,
-        ssh_sig.hash_alg(),
-        json_bytes,
-    )
-    .context("failed to construct SSHSIG signed data")?;
-    let sig_slice = ssh_sig.signature_bytes();
-    let dalek_sig = DalekSignature::from_slice(sig_slice)
-        .context("invalid Ed25519 signature length in SSHSIG")?;
-    verifying_key
-        .verify(&signed_data, &dalek_sig)
-        .context("ed25519-dalek verification of GrapheneOS signature failed")?;
+    // Ed25519 only: independent second check with ed25519-dalek.
+    if let Some(ed_pub) = expected_key.key_data().ed25519() {
+        let verifying_key = VerifyingKey::from_bytes(&ed_pub.0)
+            .context("invalid Ed25519 verifying key bytes")?;
+        let signed_data =
+            SshSig::signed_data(GRAPHENEOS_SIG_NAMESPACE, ssh_sig.hash_alg(), json_bytes)
+                .context("failed to construct SSHSIG signed data")?;
+        let dalek_sig = DalekSignature::from_slice(ssh_sig.signature_bytes())
+            .context("invalid Ed25519 signature length in SSHSIG")?;
+        verifying_key
+            .verify(&signed_data, &dalek_sig)
+            .context("ed25519-dalek verification of GrapheneOS signature failed")?;
+    }
 
     // 4. Parse JSON payload and enforce monotonic timestamp check (anti-rollback).
     let payload: GrapheneOsAttestationPayload = serde_json::from_slice(json_bytes)
@@ -357,26 +367,26 @@ mod tests {
 
         // Valid verification succeeds.
         let (keys, ts) =
-            verify_and_parse_grapheneos(payload, sig_pem.as_bytes(), &pub_openssh, 0).unwrap();
+            verify_and_parse_grapheneos(payload, sig_pem.as_bytes(), &[pub_openssh.as_str()], 0).unwrap();
         assert_eq!(ts, 1776709772);
         assert!(keys.contains("d8f879d10419eddc9fcda6280718be763f6bf12299e1f72df3ea8ad8a8eb7f80"));
 
         // Same timestamp is allowed on periodic re-sync.
         assert!(
-            verify_and_parse_grapheneos(payload, sig_pem.as_bytes(), &pub_openssh, 1776709772)
+            verify_and_parse_grapheneos(payload, sig_pem.as_bytes(), &[pub_openssh.as_str()], 1776709772)
                 .is_ok()
         );
 
         // Older timestamp (rollback attack) is rejected.
         let err =
-            verify_and_parse_grapheneos(payload, sig_pem.as_bytes(), &pub_openssh, 1776709773)
+            verify_and_parse_grapheneos(payload, sig_pem.as_bytes(), &[pub_openssh.as_str()], 1776709773)
                 .unwrap_err();
         assert!(err.to_string().contains("regression"));
 
         // Tampered payload is rejected.
         let tampered = br#"{"verifiedBootKeys":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"timestamp":1776709772}"#;
         assert!(
-            verify_and_parse_grapheneos(tampered, sig_pem.as_bytes(), &pub_openssh, 0).is_err()
+            verify_and_parse_grapheneos(tampered, sig_pem.as_bytes(), &[pub_openssh.as_str()], 0).is_err()
         );
 
         // Wrong namespace is rejected.
@@ -386,7 +396,7 @@ mod tests {
             .to_pem(LineEnding::LF)
             .unwrap();
         assert!(
-            verify_and_parse_grapheneos(payload, wrong_ns_sig.as_bytes(), &pub_openssh, 0)
+            verify_and_parse_grapheneos(payload, wrong_ns_sig.as_bytes(), &[pub_openssh.as_str()], 0)
                 .is_err()
         );
     }
@@ -407,8 +417,48 @@ mod tests {
     }
 
     #[test]
-    fn pinned_grapheneos_pubkey_parses() {
-        let key = SshPublicKey::from_openssh(GRAPHENEOS_SSH_PUBKEY).unwrap();
-        assert!(key.key_data().ed25519().is_some());
+    fn pinned_grapheneos_pubkeys_parse() {
+        let keys: Vec<_> = GRAPHENEOS_SSH_PUBKEYS
+            .iter()
+            .map(|k| SshPublicKey::from_openssh(k).unwrap())
+            .collect();
+        assert_eq!(keys[0].algorithm().as_str(), "ecdsa-sha2-nistp521");
+        assert_eq!(
+            keys[0].fingerprint(HashAlg::Sha256).to_string(),
+            "SHA256:76bgcCAUVFSZK6VuQm/f1VyzoXGATL7R9ib+b8RIzDc"
+        );
+        assert!(keys[1].key_data().ed25519().is_some());
+    }
+
+    #[test]
+    fn accepts_p521_signature_from_any_pinned_key_and_rejects_unpinned() {
+        let mut rng = rand::thread_rng();
+        let p521 = PrivateKey::random(
+            &mut rng,
+            ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP521,
+            },
+        )
+        .unwrap();
+        let ed = PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let p521_pub = p521.public_key().to_openssh().unwrap();
+        let ed_pub = ed.public_key().to_openssh().unwrap();
+
+        let payload = br#"{"verifiedBootKeys":["d8f879d10419eddc9fcda6280718be763f6bf12299e1f72df3ea8ad8a8eb7f80"],"timestamp":1776709772}"#;
+        let sig = p521
+            .sign(GRAPHENEOS_SIG_NAMESPACE, HashAlg::Sha512, payload)
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap();
+
+        let pinned = [p521_pub.as_str(), ed_pub.as_str()];
+        assert!(verify_and_parse_grapheneos(payload, sig.as_bytes(), &pinned, 0).is_ok());
+
+        let err = verify_and_parse_grapheneos(payload, sig.as_bytes(), &[ed_pub.as_str()], 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("does not match any pinned"));
+
+        let tampered = br#"{"verifiedBootKeys":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],"timestamp":1776709772}"#;
+        assert!(verify_and_parse_grapheneos(tampered, sig.as_bytes(), &pinned, 0).is_err());
     }
 }
