@@ -1,5 +1,8 @@
 name: Docker Image CI
 
+# PRs: build only. master: also push to Docker Hub, publish a GitHub Release and, once the
+# tests pass, deploy: pin the new image in homelab-gitops, which Flux rolls out.
+
 on:
   push:
     branches: [ "master" ]
@@ -15,6 +18,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.vars.outputs.TAG }}
 
     steps:
       - uses: actions/checkout@v4
@@ -70,3 +75,82 @@ jobs:
             ```bash
             docker pull ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ steps.vars.outputs.TAG }}
             ```
+
+  test:
+    name: Verify tests before deploy
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/rust.yml
+    permissions:
+      contents: read
+
+  deploy:
+    name: Pin image digest in homelab-gitops
+    needs: [build, test]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GITOPS_REPO: alexandre-k/homelab-gitops
+      MANIFEST: apps/attest-gate/deployment.yaml
+      IMAGE: kmalexandre/attest-gate
+      TAG: ${{ needs.build.outputs.tag }}
+      # GITOPS_REPO_TOKEN: a fine-grained token on homelab-gitops with Contents read/write,
+      # from an admin of it (admins may push to its protected main), as in omohide-poroporo.
+      # Secrets can't be read in an `if`, so the first step tests this instead.
+      HAS_TOKEN: ${{ secrets.GITOPS_REPO_TOKEN != '' }}
+    steps:
+      - name: Token missing
+        if: env.HAS_TOKEN != 'true'
+        run: |
+          echo "::error::GITOPS_REPO_TOKEN is not set, so nothing was deployed. The image is built: pin ${IMAGE}:${TAG} in ${MANIFEST} of ${GITOPS_REPO}."
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # with the release tags, to compare with the version that is live
+          persist-credentials: false
+          path: source
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          ref: main
+          token: ${{ secrets.GITOPS_REPO_TOKEN }}
+          path: gitops
+
+      - name: Pin the image
+        working-directory: gitops
+        run: |
+          set -euo pipefail
+          # Every image tag N has a release tag vN on the commit it was built from.
+          live="v$(sed -nE "s|^ +image: ${IMAGE}:([0-9]+)@.*|\1|p" "$MANIFEST")"
+          # Of two quick pushes, the older one may finish last: it must not roll back the newer.
+          if [[ "$live" != "v${TAG}" ]] && git -C ../source merge-base --is-ancestor "$GITHUB_SHA" "$live" 2>/dev/null; then
+            echo "::notice::${live} is already deployed and contains ${GITHUB_SHA::8}."
+            exit 0
+          fi
+          # Nothing the image contains has changed: don't restart the gateway for it. (An unknown
+          # live version makes git fail, which deploys.)
+          if git -C ../source diff --quiet "$live" "$GITHUB_SHA" -- . \
+               ':(exclude).github' ':(exclude)tests' ':(exclude,glob)*.md' 2>/dev/null; then
+            echo "::notice::Only documentation, tests or CI changed since ${live}: not deployed."
+            exit 0
+          fi
+          # Ask the registry: with `load: true`, build-push-action's own digest is the loaded
+          # image's, not the pushed one's.
+          digest=$(docker buildx imagetools inspect "docker.io/${IMAGE}:${TAG}" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::No digest for ${IMAGE}:${TAG}"; exit 1; }
+          ref="${IMAGE}:${TAG}@${digest}"
+          sed -i -E "s|^( +image: )${IMAGE}[:@].*$|\1${ref}|" "$MANIFEST"
+          grep -qF "image: ${ref}" "$MANIFEST" || { echo "::error::No image line to pin in ${MANIFEST}"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "attest-gate: deploy ${ref##*/}" "$MANIFEST"
+          for _ in 1 2 3; do
+            git pull --rebase origin main
+            git push origin HEAD:main && exit 0
+          done
+          echo "::error::Could not push the pin to ${GITOPS_REPO}."
+          exit 1
